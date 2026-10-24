@@ -34,14 +34,7 @@ ACTIVITIES = [
     ('MainActivity', None, 'Main screen.'),
     ('DiagActivity', '亮屏时间·诊断',
      'Internal diagnostics probe: adb-reachable, off the launcher by default.'),
-    ('BatteryProbeActivity', '亮屏时间·电池探针',
-     'Read-only battery probe: which battery data an unrooted app can reach.'),
-    ('BatteryCalibActivity', '亮屏时间·电池校准',
-     'Charge-counter calibration: measures resolution and drain rate so we can\n'
-     '             judge whether unplug time can be back-estimated.'),
     ('DayDetailActivity', None, 'Per-app detail for one day.'),
-    ('ChargeHistoryActivity', '充电记录',
-     'One row per discharge cycle: screen time between unplug and the next plug.'),
 ]
 
 LAUNCHER_FILTER = '''
@@ -61,12 +54,6 @@ HEAD = '''<?xml version="1.0" encoding="utf-8"?>
          and cannot be requested with requestPermissions(). -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-
-    <!-- Android 11+ package visibility. Without this the PackageManager only
-         reveals a handful of system packages, so third-party apps that clearly
-         appear in usage events cannot be resolved to a name or icon and end up
-         lumped together as "other". QUERY_ALL_PACKAGES alone is not enough on
-         this ROM; the <queries> element is what actually widens visibility. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <queries>
         <intent>
@@ -98,16 +85,6 @@ TAIL = '''
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-            </intent-filter>
-        </receiver>
-
-        <!-- Charger plug/unplug recorder. A statically registered receiver means
-             the system starts this process only when a transition happens: no
-             service, no notification, no alarm, nothing resident in between. -->
-        <receiver android:name=".PowerReceiver" android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
-                <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
             </intent-filter>
         </receiver>
 

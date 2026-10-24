@@ -18,14 +18,21 @@ import android.database.sqlite.SQLiteOpenHelper;
  *   unlocked_ms   - after the keyguard was dismissed (excludes the lock screen)
  *   unlock_count  - how many times the device was unlocked
  *
- * charge_event records charger plug/unplug transitions. A "charge session" is the
- * span between an unplug and the next plug; the screen time over that span is the
- * "screen time since last charge" figure.
+ * day_total.pair_ver records which per-app pairing algorithm produced the day's
+ * rows. Bumping PAIR_VERSION in UsageRepo makes every older day look unarchived, so
+ * it is recomputed once with the corrected algorithm instead of keeping numbers the
+ * previous one inflated.
  */
 public class Db extends SQLiteOpenHelper {
 
     public static final String NAME = "screentime.db";
-    public static final int VERSION = 3;
+
+    /**
+     * 5 - the charger-tracking feature existed; it has since been removed, which
+     *     needed no schema change.
+     * 6 - day_total.pair_ver.
+     */
+    public static final int VERSION = 6;
 
     public Db(Context ctx) {
         super(ctx, NAME, null, VERSION);
@@ -39,7 +46,8 @@ public class Db extends SQLiteOpenHelper {
                 + "unlocked_ms INTEGER NOT NULL DEFAULT 0,"
                 + "unlock_count INTEGER NOT NULL DEFAULT 0,"
                 + "app_count INTEGER NOT NULL,"
-                + "created_at INTEGER NOT NULL)");
+                + "created_at INTEGER NOT NULL,"
+                + "pair_ver INTEGER NOT NULL DEFAULT 0)");
         db.execSQL("CREATE TABLE app_usage ("
                 + "day TEXT NOT NULL,"
                 + "pkg TEXT NOT NULL,"
@@ -48,17 +56,6 @@ public class Db extends SQLiteOpenHelper {
                 + "last_ts INTEGER NOT NULL,"
                 + "PRIMARY KEY (day, pkg))");
         db.execSQL("CREATE INDEX idx_app_usage_day ON app_usage(day)");
-        createChargeTables(db);
-    }
-
-    private static void createChargeTables(SQLiteDatabase db) {
-        // One row per charger transition. plugged: 1 = plugged in, 0 = unplugged.
-        db.execSQL("CREATE TABLE IF NOT EXISTS charge_event ("
-                + "ts INTEGER PRIMARY KEY,"             // wall clock, millis
-                + "plugged INTEGER NOT NULL,"
-                + "elapsed INTEGER NOT NULL DEFAULT 0," // boot-relative, for uptime checks
-                + "source INTEGER NOT NULL DEFAULT 0)");// where the record came from
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_charge_event_ts ON charge_event(ts)");
     }
 
     @Override
@@ -68,8 +65,13 @@ public class Db extends SQLiteOpenHelper {
             try { db.execSQL("ALTER TABLE day_total ADD COLUMN unlocked_ms INTEGER NOT NULL DEFAULT 0"); } catch (Throwable ignore) {}
             try { db.execSQL("ALTER TABLE day_total ADD COLUMN unlock_count INTEGER NOT NULL DEFAULT 0"); } catch (Throwable ignore) {}
         }
-        if (oldV < 3) {
-            createChargeTables(db);
+        if (oldV < 6) {
+            // Default 0 marks every existing day as produced by the old pairing, so it
+            // is rescanned once and, where the raw events are still there, corrected.
+            try { db.execSQL("ALTER TABLE day_total ADD COLUMN pair_ver INTEGER NOT NULL DEFAULT 0"); } catch (Throwable ignore) {}
         }
+        // Databases created by builds 3-5 may carry empty charge_event / charge_error
+        // tables from the removed feature. They are harmless and left alone rather
+        // than dropped, so no historical row is ever destroyed.
     }
 }

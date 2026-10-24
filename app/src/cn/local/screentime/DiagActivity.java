@@ -165,6 +165,46 @@ public class DiagActivity extends Activity {
             }
         }
 
+        // --- 7) archive state: has each stored day been finalised? ---
+        // A row is only final once it was written AFTER that day ended. Rows written
+        // while the day was still running are partial snapshots and get rescanned by
+        // the next refresh - that is the fix for days being frozen at a mid-day value.
+        Utils.append(sb, "");
+        Utils.append(sb, "[7] 归档状态 + 应用用时校验");
+        Utils.append(sb, "     「仍会重算」= 当初是半截快照，或被旧算法写过");
+        Db dbx = new Db(this);
+        android.database.Cursor ac = dbx.getReadableDatabase().rawQuery(
+                "SELECT day, total_ms, created_at, pair_ver FROM day_total"
+                        + " ORDER BY day DESC LIMIT 12", null);
+        SimpleDateFormat df = new SimpleDateFormat("MM-dd HH:mm", Locale.US);
+        while (ac.moveToNext()) {
+            String dd = ac.getString(0);
+            long tot = ac.getLong(1);
+            long created = ac.getLong(2);
+            int pv = ac.getInt(3);
+            long endOfDay = dayEndOf(dd);
+            String flag;
+            if (pv < 1) flag = "  旧算法, 待重算";
+            else if (endOfDay > 0 && created >= endOfDay) flag = "  已定稿";
+            else flag = "  仍会重算";
+
+            // Invariant: the per-app rows of a day must not add up to more than the
+            // day's screen-on time. Violations mean the stored rows predate the
+            // pairing fix, or several windows were genuinely visible at once.
+            long appSum = 0;
+            android.database.Cursor sc2 = dbx.getReadableDatabase().rawQuery(
+                    "SELECT SUM(total_ms) FROM app_usage WHERE day=?", new String[]{dd});
+            if (sc2.moveToFirst() && !sc2.isNull(0)) appSum = sc2.getLong(0);
+            sc2.close();
+
+            Utils.append(sb, "     " + dd + "  亮屏 " + Fmt.dur(tot)
+                    + "  应用合计 " + Fmt.dur(appSum)
+                    + "  写入于 " + df.format(new Date(created))
+                    + flag
+                    + (appSum > tot ? "  ⚠ 超过亮屏" : ""));
+        }
+        ac.close();
+
         TextView tv = new TextView(this);
         tv.setText(sb.toString());
         tv.setTextSize(11);
@@ -217,6 +257,21 @@ public class DiagActivity extends Activity {
         }
         if (onAt >= 0) total += Math.max(0, to - onAt);
         return total;
+    }
+
+    /** Local midnight of the day AFTER the given yyyy-MM-dd, i.e. that day's end. */
+    private static long dayEndOf(String day) {
+        Calendar c = Calendar.getInstance();
+        try {
+            String[] p = day.split("-");
+            c.set(Integer.parseInt(p[0]), Integer.parseInt(p[1]) - 1, Integer.parseInt(p[2]),
+                    0, 0, 0);
+            c.set(Calendar.MILLISECOND, 0);
+            c.add(Calendar.DAY_OF_YEAR, 1);
+            return c.getTimeInMillis();
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     /** Foreground milliseconds in [from,to) by pairing ACTIVITY_RESUMED / PAUSED. */

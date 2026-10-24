@@ -39,6 +39,18 @@ public class UsageRepo {
     /** How far back we bother scanning events. */
     private static final int SCAN_DAYS = 10;
 
+    /**
+     * Version of the per-app pairing algorithm that produced a stored day.
+     *
+     * Bump this whenever pairing changes in a way that makes older rows wrong. Days
+     * stored under a lower version are treated as unarchived and recomputed once.
+     *   1 - foreground spans are intersected with the lit-screen spans, and a span is
+     *       closed when another package comes to the front (previously an unpaired
+     *       resume ran to the end of the window, so one app could claim hours it never
+     *       spent on screen, and per-app totals could exceed the day's screen-on).
+     */
+    private static final int PAIR_VERSION = 1;
+
     private final Context ctx;
     private final Db db;
 
@@ -148,6 +160,11 @@ public class UsageRepo {
         UsageEvents.Event e = new UsageEvents.Event();
         long onAt = -1;          // screen interactive start
         long unlockedAt = -1;    // keyguard hidden start
+        boolean sawOff = false;
+        // Disjoint [on, off) spans during which the panel was lit. Per-app foreground
+        // time is intersected with these, which is what keeps one app from reporting
+        // more time than the screen was ever on.
+        List<long[]> lit = new ArrayList<>();
         Map<String, Integer> refs = new HashMap<>();
         Map<String, Long> opStart = new HashMap<>();
 
@@ -161,10 +178,13 @@ public class UsageRepo {
             if (type == UsageEvents.Event.SCREEN_INTERACTIVE) {
                 if (onAt < 0) onAt = ts;
             } else if (type == UsageEvents.Event.SCREEN_NON_INTERACTIVE) {
-                if (onAt >= 0) {
-                    out.screenOnMs += Math.max(0, ts - onAt);
-                    onAt = -1;
-                }
+                // A screen-off with no screen-on before it means the panel was already
+                // lit when the window opened, so the lit span starts at `from`. Without
+                // this the first session of the day is silently dropped.
+                long start = onAt >= 0 ? onAt : (!sawOff ? from : -1);
+                if (start >= 0 && ts > start) lit.add(new long[]{start, ts});
+                onAt = -1;
+                sawOff = true;
             } else if (type == UsageEvents.Event.KEYGUARD_HIDDEN) {
                 if (unlockedAt < 0) {
                     unlockedAt = ts;
@@ -178,6 +198,18 @@ public class UsageRepo {
             } else if (type == resumeType()) {
                 String pkg = e.getPackageName();
                 if (pkg == null) continue;
+                // Single-window rule: when a different package reaches the front, any
+                // package still marked resumed is no longer visible - it was paused,
+                // finished or killed without an event we can see. Close those spans
+                // here. Previously they ran to the end of the day, which is what made
+                // a killed app look like it had been used for hours afterwards.
+                for (String other : new ArrayList<>(opStart.keySet())) {
+                    if (other.equals(pkg)) continue;
+                    Long st = opStart.remove(other);
+                    refs.remove(other);
+                    if (st == null) continue;
+                    addForeground(out, other, st, ts, litMs(st, ts, lit, onAt));
+                }
                 Integer r = refs.get(pkg);
                 int n = (r == null ? 0 : r) + 1;
                 refs.put(pkg, n);
@@ -198,11 +230,7 @@ public class UsageRepo {
                     refs.remove(pkg);
                     Long st = opStart.remove(pkg);
                     if (st != null) {
-                        long[] cur = out.apps.get(pkg);
-                        if (cur == null) cur = new long[]{0, st, ts};
-                        cur[0] += Math.max(0, ts - st);
-                        if (cur[2] < ts) cur[2] = ts;
-                        out.apps.put(pkg, cur);
+                        addForeground(out, pkg, st, ts, litMs(st, ts, lit, onAt));
                     }
                 } else {
                     refs.put(pkg, n);
@@ -210,19 +238,50 @@ public class UsageRepo {
             }
         }
 
-        if (onAt >= 0) out.screenOnMs += Math.max(0, to - onAt);
+        // Close the trailing lit span, then total it up.
+        if (onAt >= 0) {
+            if (to > onAt) lit.add(new long[]{onAt, to});
+            onAt = -1;
+        }
+        for (long[] iv : lit) out.screenOnMs += Math.max(0, iv[1] - iv[0]);
         if (unlockedAt >= 0) out.unlockedMs += Math.max(0, to - unlockedAt);
 
         long end = Math.min(to, now());
         for (Map.Entry<String, Long> en : opStart.entrySet()) {
-            long d = Math.max(0, end - en.getValue());
-            long[] cur = out.apps.get(en.getKey());
-            if (cur == null) cur = new long[]{0, en.getValue(), end};
-            cur[0] += d;
-            if (cur[2] < end) cur[2] = end;
-            out.apps.put(en.getKey(), cur);
+            long st = en.getValue();
+            if (end <= st) continue;
+            addForeground(out, en.getKey(), st, end, litMs(st, end, lit, -1));
         }
         return out;
+    }
+
+    /** Fold one foreground span into the per-package totals. */
+    private static void addForeground(DayScan out, String pkg, long st, long en, long ms) {
+        long[] cur = out.apps.get(pkg);
+        if (cur == null) cur = new long[]{0, st, en};
+        cur[0] += Math.max(0, ms);
+        if (cur[1] == 0 || st < cur[1]) cur[1] = st;
+        if (en > cur[2]) cur[2] = en;
+        out.apps.put(pkg, cur);
+    }
+
+    /**
+     * Portion of [st, en) during which the panel was lit.
+     * `openOn` is the start of a lit span that has not closed yet, or -1.
+     */
+    private static long litMs(long st, long en, List<long[]> lit, long openOn) {
+        if (en <= st) return 0;
+        long sum = 0;
+        for (long[] iv : lit) {
+            long a = Math.max(st, iv[0]);
+            long b = Math.min(en, iv[1]);
+            if (b > a) sum += b - a;
+        }
+        if (openOn >= 0) {
+            long a = Math.max(st, openOn);
+            if (en > a) sum += en - a;
+        }
+        return sum;
     }
 
     /** ACTVITY_RESUMED on API 29+, MOVE_TO_FOREGROUND before that. */
@@ -260,10 +319,28 @@ public class UsageRepo {
 
             DayScan sc = scanDay(from, to);
             if (!sc.hasEvents) continue;
+
+            if (!isToday) {
+                // Never shrink a stored day. A day that is still inside the
+                // event-retention window is rescanned to its true value; once the
+                // system has aged its raw events out the rescan comes back truncated,
+                // and that truncated figure must not replace the fuller one.
+                long prev = storedTotal(d);
+                if (prev >= 0 && sc.screenOnMs < prev) {
+                    android.util.Log.i("ScreenTime", "day " + d + ": keeping stored "
+                            + prev / 60000 + "min (rescan saw only "
+                            + sc.screenOnMs / 60000 + "min)");
+                    continue;
+                }
+            }
             written++;
 
             w.beginTransaction();
             try {
+                // Replace this day's rows wholesale. Updating them one by one would
+                // leave behind entries for packages the rescan no longer reports, and
+                // those are exactly the inflated leftovers of the old pairing bug.
+                w.delete("app_usage", "day=?", new String[]{d});
                 long total = 0;
                 for (Map.Entry<String, long[]> en : sc.apps.entrySet()) {
                     long[] v = en.getValue();
@@ -284,13 +361,16 @@ public class UsageRepo {
                 cv.put("unlock_count", sc.unlockCount);
                 cv.put("app_count", sc.apps.size());
                 cv.put("created_at", nowMs);
+                cv.put("pair_ver", PAIR_VERSION);
                 w.insertWithOnConflict("day_total", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
                 w.setTransactionSuccessful();
                 android.util.Log.i("ScreenTime", "day " + d
                         + " screenOn=" + sc.screenOnMs / 60000 + "min"
                         + " unlocked=" + sc.unlockedMs / 60000 + "min"
                         + " unlocks=" + sc.unlockCount
-                        + " apps=" + sc.apps.size());
+                        + " apps=" + sc.apps.size()
+                        + " appSum=" + total / 60000 + "min"
+                        + (total > sc.screenOnMs ? "  (app sum exceeds screen-on)" : ""));
             } finally {
                 w.endTransaction();
             }
@@ -302,14 +382,39 @@ public class UsageRepo {
 
     // ------------------------------------------------------------ stored queries
 
-    /** True when this past day is already archived and will not change. */
+    /**
+     * True when this past day is fully archived and will not change any more.
+     *
+     * The row must have been written AFTER the day ended. That condition is what
+     * makes this correct: the same table also receives a row for the current day on
+     * every refresh (see refresh(), i == 0, where `to` is clamped to "now"), so a
+     * row merely existing proves nothing. Requiring `created_at >= nextMidnight(day)`
+     * distinguishes a real end-of-day archive from a partial snapshot taken while
+     * the day was still running.
+     *
+     * Before this check, the first partial snapshot of a day froze that day forever:
+     * opening the app at, say, 20:00 wrote the day's total up to 20:00, and every
+     * later refresh skipped the day as "already archived". The result was that a day
+     * which really had nine hours of screen-on could be permanently stored as two.
+     */
     private boolean alreadyArchived(String day) {
+        long endOfDay = nextMidnight(day);
+        if (endOfDay <= 0) return false;
         Cursor c = db.getReadableDatabase().rawQuery(
-                "SELECT 1 FROM day_total WHERE day=? AND created_at>0",
-                new String[]{day});
+                "SELECT 1 FROM day_total WHERE day=? AND created_at>=? AND pair_ver>=?",
+                new String[]{day, String.valueOf(endOfDay), String.valueOf(PAIR_VERSION)});
         boolean b = c.moveToFirst();
         c.close();
         return b;
+    }
+
+    /** Stored screen-on total for a day, or -1 when the day has no row yet. */
+    private long storedTotal(String day) {
+        Cursor c = db.getReadableDatabase().rawQuery(
+                "SELECT total_ms FROM day_total WHERE day=?", new String[]{day});
+        long v = c.moveToFirst() ? c.getLong(0) : -1;
+        c.close();
+        return v;
     }
 
     public Map<String, Long> totals(int limitDays) {
@@ -374,76 +479,20 @@ public class UsageRepo {
         return out;
     }
 
-    /** Live read for today, so the number is fresh even before a refresh lands. */
+    /**
+     * Live read for today, so the numbers are fresh even before a refresh lands.
+     *
+     * Uses scanDay rather than a separate pairing routine: there used to be a second
+     * copy of the resume/pause logic here, and it drifted from the fixed one - it kept
+     * the "unpaired resume runs to the end of the window" behaviour that made per-app
+     * time exceed the screen-on total. One implementation, one set of rules.
+     */
     public List<AppUse> liveApps(String day) {
         long from = midnight(day);
         long to = Math.min(nextMidnight(day), now());
-        return appsInRange(from, to);
-    }
-
-    /**
-     * Per-app foreground time over an arbitrary window.
-     *
-     * Derived from events rather than the daily buckets, because a charge cycle
-     * starts at an arbitrary time of day and would not line up with a bucket.
-     * Reference counting handles packages whose activities resume/pause in an
-     * interleaved order.
-     */
-    public List<AppUse> appsInRange(long from, long to) {
+        DayScan sc = scanDay(from, to);
         List<AppUse> out = new ArrayList<>();
-        UsageStatsManager m = usm();
-        if (m == null || to <= from) return out;
-        UsageEvents ev = m.queryEvents(from, to);
-        if (ev == null) return out;
-
-        UsageEvents.Event e = new UsageEvents.Event();
-        Map<String, Integer> refs = new HashMap<>();
-        Map<String, Long> openAt = new HashMap<>();
-        Map<String, long[]> acc = new LinkedHashMap<>();     // pkg -> {ms, first, last}
-        long end = Math.min(to, now());
-
-        while (ev.hasNextEvent()) {
-            ev.getNextEvent(e);
-            int type = e.getEventType();
-            long ts = e.getTimeStamp();
-            String pkg = e.getPackageName();
-            if (pkg == null) continue;
-            if (type == resumeType()) {
-                Integer r = refs.get(pkg);
-                int n = (r == null ? 0 : r) + 1;
-                refs.put(pkg, n);
-                if (n == 1) openAt.put(pkg, ts);
-                long[] cur = acc.get(pkg);
-                if (cur == null) acc.put(pkg, new long[]{0, ts, ts});
-                else {
-                    if (cur[1] == 0 || ts < cur[1]) cur[1] = ts;
-                    if (ts > cur[2]) cur[2] = ts;
-                }
-            } else if (type == pauseType()) {
-                Integer r = refs.get(pkg);
-                if (r == null || r <= 0) continue;
-                int n = r - 1;
-                if (n == 0) {
-                    refs.remove(pkg);
-                    Long st = openAt.remove(pkg);
-                    long[] cur = acc.get(pkg);
-                    if (cur == null) cur = new long[]{0, st == null ? ts : st, ts};
-                    if (st != null) cur[0] += Math.max(0, ts - st);
-                    if (cur[2] < ts) cur[2] = ts;
-                    acc.put(pkg, cur);
-                } else {
-                    refs.put(pkg, n);
-                }
-            }
-        }
-        for (Map.Entry<String, Long> en : openAt.entrySet()) {
-            long[] cur = acc.get(en.getKey());
-            if (cur == null) cur = new long[]{0, en.getValue(), end};
-            cur[0] += Math.max(0, end - en.getValue());
-            if (cur[2] < end) cur[2] = end;
-            acc.put(en.getKey(), cur);
-        }
-        for (Map.Entry<String, long[]> en : acc.entrySet()) {
+        for (Map.Entry<String, long[]> en : sc.apps.entrySet()) {
             long[] v = en.getValue();
             if (v[0] <= 0) continue;
             out.add(new AppUse(en.getKey(), v[0], v[1], v[2]));
@@ -452,44 +501,6 @@ public class UsageRepo {
             @Override public int compare(AppUse a, AppUse b) { return Long.compare(b.ms, a.ms); }
         });
         return out;
-    }
-
-    /**
-     * Screen-on total and unlock count over an arbitrary window.
-     * Returns {screenOnMs, unlockCount}.
-     */
-    public long[] screenOnInRange(long from, long to) {
-        long screen = 0, unlocks = 0;
-        UsageStatsManager m = usm();
-        if (m == null || to <= from) return new long[]{0, 0};
-        UsageEvents ev = m.queryEvents(from, to);
-        if (ev == null) return new long[]{0, 0};
-        UsageEvents.Event e = new UsageEvents.Event();
-        long onAt = -1;
-        boolean sawOn = false;
-        boolean sawOff = false;
-        long firstOff = 0;
-        while (ev.hasNextEvent()) {
-            ev.getNextEvent(e);
-            int type = e.getEventType();
-            long ts = e.getTimeStamp();
-            if (type == UsageEvents.Event.SCREEN_INTERACTIVE) {
-                if (onAt < 0) onAt = ts;
-                sawOn = true;
-            } else if (type == UsageEvents.Event.SCREEN_NON_INTERACTIVE) {
-                if (!sawOff) { sawOff = true; firstOff = ts; }
-                if (onAt >= 0) { screen += Math.max(0, ts - onAt); onAt = -1; }
-            } else if (type == UsageEvents.Event.KEYGUARD_HIDDEN) {
-                unlocks++;
-            }
-        }
-        if (onAt >= 0) screen += Math.max(0, to - onAt);
-        // Window opened with the screen already lit: no INTERACTIVE event inside
-        // it, so count from the window start up to the first screen-off.
-        if (!sawOn && sawOff && firstOff > from) {
-            screen += Math.max(0, firstOff - from);
-        }
-        return new long[]{screen, unlocks};
     }
 
     public static class AppUse {
