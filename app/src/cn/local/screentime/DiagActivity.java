@@ -205,6 +205,30 @@ public class DiagActivity extends Activity {
         }
         ac.close();
 
+        // --- 8) hourly buckets must add up to the daily total ---
+        // Both are derived from a single interval scan, so any difference means the
+        // archive wrote inconsistent rows (or the day predates the hourly feature).
+        Utils.append(sb, "");
+        Utils.append(sb, "[8] 分时段一致性（分时合计应等于全天）");
+        android.database.Cursor hc = dbx.getReadableDatabase().rawQuery(
+                "SELECT day, total_ms FROM day_total ORDER BY day DESC LIMIT 8", null);
+        while (hc.moveToNext()) {
+            String dd = hc.getString(0);
+            long dayTotal = hc.getLong(1);
+            long hourSum = 0;
+            android.database.Cursor hs = dbx.getReadableDatabase().rawQuery(
+                    "SELECT SUM(screen_on_ms) FROM hour_stat WHERE day=?", new String[]{dd});
+            if (hs.moveToFirst() && !hs.isNull(0)) hourSum = hs.getLong(0);
+            hs.close();
+            String mark;
+            if (hourSum == 0 && dayTotal == 0) mark = "  (无数据)";
+            else if (hourSum == dayTotal) mark = "  OK";
+            else mark = "  ⚠ 差 " + Fmt.dur(Math.abs(dayTotal - hourSum));
+            Utils.append(sb, "     " + dd + "  全天 " + Fmt.dur(dayTotal)
+                    + "  分时合计 " + Fmt.dur(hourSum) + mark);
+        }
+        hc.close();
+
         TextView tv = new TextView(this);
         tv.setText(sb.toString());
         tv.setTextSize(11);

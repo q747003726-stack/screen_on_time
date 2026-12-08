@@ -46,6 +46,12 @@ public class MainActivity extends Activity {
 
     private String month;      // yyyy-MM currently shown
     private String selected;   // yyyy-MM-dd
+    /**
+     * Last date tapped on the calendar, used to tell "select this date" from "open
+     * this date's detail". First tap on a date selects it inline; tapping the date
+     * that is already selected opens the hourly detail screen.
+     */
+    private String lastClickedDay;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -191,6 +197,15 @@ public class MainActivity extends Activity {
         cal = new MonthCalendarView(this);
         cal.setOnDayClick(new MonthCalendarView.OnDayClick() {
             @Override public void onDay(String day) {
+                // First tap on a date behaves exactly as before: select it inline.
+                // Tapping the date that is already selected drills into its detail.
+                if (day != null && day.equals(selected) && day.equals(lastClickedDay)) {
+                    Intent i = new Intent(MainActivity.this, DayDetailActivity.class);
+                    i.putExtra(DayDetailActivity.EXTRA_DAY, day);
+                    startActivity(i);
+                    return;
+                }
+                lastClickedDay = day;
                 selected = day;
                 chart.setSelected(day);
                 renderHeader(day);
@@ -210,6 +225,7 @@ public class MainActivity extends Activity {
         chart = new BarChartView(this);
         chart.setOnBarClick(new BarChartView.OnBarClick() {
             @Override public void onDay(String day) {
+                lastClickedDay = null;   // a calendar tap on this date should select first
                 selected = day;
                 cal.setSelected(day);
                 renderHeader(day);
@@ -269,6 +285,7 @@ public class MainActivity extends Activity {
         // never browse into the future
         if (next.compareTo(UsageRepo.today()) > 0) return;
         selected = next;
+        lastClickedDay = null;   // the arrows made this selection, not a calendar tap
 
         // follow the month when the arrow crosses a month boundary
         String m = selected.length() >= 7 ? selected.substring(0, 7) : month;

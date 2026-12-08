@@ -51,6 +51,27 @@ public class UsageRepo {
      */
     private static final int PAIR_VERSION = 1;
 
+    /**
+     * Version of the hourly bucketing that produced a day's hour rows.
+     *
+     * Bump when the bucketing rules change so that older days, whose rows were made
+     * by the previous rules, are recomputed once instead of staying inconsistent with
+     * the daily totals.
+     *   1 - intervals are split at local hour boundaries; per-app time is clipped to
+     *       the lit-screen spans and then bucketed.
+     */
+    private static final int HOUR_VERSION = 1;
+
+    /**
+     * Upper bound on distinct packages stored per hour. Real hours rarely contain
+     * more; anything beyond it is folded into {@link #PKG_OTHER} so the hour's app
+     * total still reconciles with its screen-on time instead of silently shrinking.
+     */
+    private static final int APPS_PER_HOUR = 30;
+
+    /** Pseudo package holding the tail of an unusually busy hour. */
+    public static final String PKG_OTHER = "__other__";
+
     private final Context ctx;
     private final Db db;
 
@@ -148,9 +169,75 @@ public class UsageRepo {
      * Keeping both means the UI can show whichever matches the reference app.
      */
     public DayScan scanDay(long from, long to) {
-        DayScan out = new DayScan();
-        out.dayStart = from;
-        out.dayEnd = to;
+        return aggregateDay(collectIntervals(from, to));
+    }
+
+    /** The same scan, bucketed into the 24 local hours of the window's day. */
+    public HourScan scanHours(long from, long to) {
+        return aggregateHours(collectIntervals(from, to));
+    }
+
+    // ------------------------------------------------------------ interval scan
+
+    /** Raw intervals recovered from one queryEvents() call. */
+    public static class IntervalScan {
+        public final List<long[]> lit = new ArrayList<>();        // [on, off)
+        public final List<long[]> unlocked = new ArrayList<>();   // [hidden, shown)
+        public final List<AppSpan> spans = new ArrayList<>();     // foreground spans
+        public int unlockCount;
+        public boolean hasEvents;
+        public long from;
+        public long to;
+    }
+
+    /** One stretch of time during which a package was in the foreground. */
+    public static class AppSpan {
+        public final String pkg;
+        public final long start;
+        public final long end;
+
+        AppSpan(String pkg, long start, long end) {
+            this.pkg = pkg;
+            this.start = start;
+            this.end = end;
+        }
+    }
+
+    /** Per-hour breakdown of one day. */
+    public static class HourScan {
+        public final long[] screenOnMs = new long[24];
+        public final long[] unlockedMs = new long[24];
+        public final int[] unlockCount = new int[24];
+        /** hour -> pkg -> {ms, first, last} */
+        public final Map<Integer, Map<String, long[]>> apps = new HashMap<>();
+        public boolean hasEvents;
+
+        public Map<String, long[]> appsAt(int hour) {
+            Map<String, long[]> m = apps.get(hour);
+            return m == null ? new HashMap<String, long[]>() : m;
+        }
+
+        public long screenOnAt(int hour) {
+            return screenOnMs[hour];
+        }
+    }
+
+    /**
+     * The single place that turns usage events into intervals.
+     *
+     * Everything else - the day totals, the 24-hour buckets, the live app list - is
+     * derived from this one result, so
+     *
+     *     sum(hours) == day total
+     *
+     * holds by construction rather than because two implementations happen to agree.
+     * An earlier bug came from exactly that: a second copy of this pairing drifted
+     * and per-app time ended up larger than the day's screen-on time.
+     */
+    private IntervalScan collectIntervals(long from, long to) {
+        IntervalScan out = new IntervalScan();
+        out.from = from;
+        out.to = to;
         UsageStatsManager m = usm();
         if (m == null) return out;
 
@@ -161,10 +248,7 @@ public class UsageRepo {
         long onAt = -1;          // screen interactive start
         long unlockedAt = -1;    // keyguard hidden start
         boolean sawOff = false;
-        // Disjoint [on, off) spans during which the panel was lit. Per-app foreground
-        // time is intersected with these, which is what keeps one app from reporting
-        // more time than the screen was ever on.
-        List<long[]> lit = new ArrayList<>();
+        List<long[]> lit = out.lit;
         Map<String, Integer> refs = new HashMap<>();
         Map<String, Long> opStart = new HashMap<>();
 
@@ -192,7 +276,7 @@ public class UsageRepo {
                 }
             } else if (type == UsageEvents.Event.KEYGUARD_SHOWN) {
                 if (unlockedAt >= 0) {
-                    out.unlockedMs += Math.max(0, ts - unlockedAt);
+                    if (ts > unlockedAt) out.unlocked.add(new long[]{unlockedAt, ts});
                     unlockedAt = -1;
                 }
             } else if (type == resumeType()) {
@@ -201,25 +285,17 @@ public class UsageRepo {
                 // Single-window rule: when a different package reaches the front, any
                 // package still marked resumed is no longer visible - it was paused,
                 // finished or killed without an event we can see. Close those spans
-                // here. Previously they ran to the end of the day, which is what made
-                // a killed app look like it had been used for hours afterwards.
+                // here instead of letting them run to the end of the window.
                 for (String other : new ArrayList<>(opStart.keySet())) {
                     if (other.equals(pkg)) continue;
                     Long st = opStart.remove(other);
                     refs.remove(other);
-                    if (st == null) continue;
-                    addForeground(out, other, st, ts, litMs(st, ts, lit, onAt));
+                    if (st != null && ts > st) out.spans.add(new AppSpan(other, st, ts));
                 }
                 Integer r = refs.get(pkg);
                 int n = (r == null ? 0 : r) + 1;
                 refs.put(pkg, n);
                 if (n == 1) opStart.put(pkg, ts);
-                long[] cur = out.apps.get(pkg);
-                if (cur == null) out.apps.put(pkg, new long[]{0, ts, ts});
-                else {
-                    if (cur[1] == 0 || ts < cur[1]) cur[1] = ts;
-                    if (ts > cur[2]) cur[2] = ts;
-                }
             } else if (type == pauseType()) {
                 String pkg = e.getPackageName();
                 if (pkg == null) continue;
@@ -229,40 +305,129 @@ public class UsageRepo {
                 if (n == 0) {
                     refs.remove(pkg);
                     Long st = opStart.remove(pkg);
-                    if (st != null) {
-                        addForeground(out, pkg, st, ts, litMs(st, ts, lit, onAt));
-                    }
+                    if (st != null && ts > st) out.spans.add(new AppSpan(pkg, st, ts));
                 } else {
                     refs.put(pkg, n);
                 }
             }
         }
 
-        // Close the trailing lit span, then total it up.
+        // Close the trailing spans.
         if (onAt >= 0) {
             if (to > onAt) lit.add(new long[]{onAt, to});
             onAt = -1;
         }
-        for (long[] iv : lit) out.screenOnMs += Math.max(0, iv[1] - iv[0]);
-        if (unlockedAt >= 0) out.unlockedMs += Math.max(0, to - unlockedAt);
+        if (unlockedAt >= 0) {
+            if (to > unlockedAt) out.unlocked.add(new long[]{unlockedAt, to});
+            unlockedAt = -1;
+        }
 
         long end = Math.min(to, now());
         for (Map.Entry<String, Long> en : opStart.entrySet()) {
             long st = en.getValue();
-            if (end <= st) continue;
-            addForeground(out, en.getKey(), st, end, litMs(st, end, lit, -1));
+            if (end > st) out.spans.add(new AppSpan(en.getKey(), st, end));
         }
         return out;
     }
 
-    /** Fold one foreground span into the per-package totals. */
-    private static void addForeground(DayScan out, String pkg, long st, long en, long ms) {
-        long[] cur = out.apps.get(pkg);
-        if (cur == null) cur = new long[]{0, st, en};
-        cur[0] += Math.max(0, ms);
-        if (cur[1] == 0 || st < cur[1]) cur[1] = st;
-        if (en > cur[2]) cur[2] = en;
-        out.apps.put(pkg, cur);
+    // ------------------------------------------------------------- aggregation
+
+    /** Whole-window totals, derived from the interval scan. */
+    private DayScan aggregateDay(IntervalScan iv) {
+        DayScan out = new DayScan();
+        out.dayStart = iv.from;
+        out.dayEnd = iv.to;
+        out.hasEvents = iv.hasEvents;
+        out.unlockCount = iv.unlockCount;
+        for (long[] l : iv.lit) out.screenOnMs += Math.max(0, l[1] - l[0]);
+        for (long[] u : iv.unlocked) out.unlockedMs += Math.max(0, u[1] - u[0]);
+        for (AppSpan sp : iv.spans) {
+            long ms = litMs(sp.start, sp.end, iv.lit, -1);
+            long[] cur = out.apps.get(sp.pkg);
+            if (cur == null) cur = new long[]{0, sp.start, sp.end};
+            cur[0] += ms;
+            if (cur[1] == 0 || sp.start < cur[1]) cur[1] = sp.start;
+            if (sp.end > cur[2]) cur[2] = sp.end;
+            out.apps.put(sp.pkg, cur);
+        }
+        return out;
+    }
+
+    /** The same intervals, bucketed into the 24 local hours of the window's day. */
+    private HourScan aggregateHours(IntervalScan iv) {
+        HourScan out = new HourScan();
+        out.hasEvents = iv.hasEvents;
+        for (long[] l : iv.lit) spread(out.screenOnMs, l[0], l[1]);
+        for (long[] u : iv.unlocked) {
+            spread(out.unlockedMs, u[0], u[1]);
+            out.unlockCount[hourOf(u[0])]++;
+        }
+        for (AppSpan sp : iv.spans) {
+            // Only the lit part counts; the remainder happened with the panel off.
+            for (long[] l : iv.lit) {
+                long a = Math.max(sp.start, l[0]);
+                long b = Math.min(sp.end, l[1]);
+                if (b > a) spreadApp(out, sp.pkg, a, b);
+            }
+        }
+        return out;
+    }
+
+    /** Add [start, end) to a 24-slot array, splitting at every local hour boundary. */
+    private static void spread(long[] out, long start, long end) {
+        long t = start;
+        while (t < end) {
+            long segEnd = Math.min(end, nextHourBoundary(t));
+            if (segEnd > t) out[hourOf(t)] += segEnd - t;
+            t = segEnd;
+        }
+    }
+
+    /** The same split, accumulating per package instead of into a plain array. */
+    private static void spreadApp(HourScan out, String pkg, long start, long end) {
+        long t = start;
+        while (t < end) {
+            long segEnd = Math.min(end, nextHourBoundary(t));
+            if (segEnd > t) {
+                int h = hourOf(t);
+                Map<String, long[]> m = out.apps.get(h);
+                if (m == null) {
+                    m = new HashMap<>();
+                    out.apps.put(h, m);
+                }
+                long[] cur = m.get(pkg);
+                if (cur == null) cur = new long[]{0, t, segEnd};
+                cur[0] += segEnd - t;
+                if (cur[1] == 0 || t < cur[1]) cur[1] = t;
+                if (segEnd > cur[2]) cur[2] = segEnd;
+                m.put(pkg, cur);
+            }
+            t = segEnd;
+        }
+    }
+
+    /**
+     * Start of the next local hour after ts.
+     *
+     * Computed through Calendar because an hour is not always 3600 s (DST
+     * transitions), so ts + 3_600_000 can skip or repeat a bucket.
+     */
+    private static long nextHourBoundary(long ts) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(ts);
+        c.set(Calendar.MINUTE, 0);
+        c.set(Calendar.SECOND, 0);
+        c.set(Calendar.MILLISECOND, 0);
+        c.add(Calendar.HOUR_OF_DAY, 1);
+        long v = c.getTimeInMillis();
+        return v > ts ? v : ts + 1;   // never stall on a degenerate clock change
+    }
+
+    /** Local hour (0..23) of a timestamp. */
+    public static int hourOf(long ts) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(ts);
+        return c.get(Calendar.HOUR_OF_DAY);
     }
 
     /**
@@ -317,8 +482,17 @@ public class UsageRepo {
             boolean isToday = (i == 0);
             if (!isToday && alreadyArchived(d)) continue;
 
-            DayScan sc = scanDay(from, to);
-            if (!sc.hasEvents) continue;
+            IntervalScan iv = collectIntervals(from, to);
+            if (!iv.hasEvents) {
+                // Nothing recoverable for this day. Mark the hourly side done so it is
+                // not retried on every refresh, and leave existing rows untouched.
+                if (!isToday) markHourDone(d);
+                continue;
+            }
+            DayScan sc = aggregateDay(iv);
+            HourScan hs = aggregateHours(iv);
+            long hoursSum = 0;
+            for (int h = 0; h < 24; h++) hoursSum += hs.screenOnMs[h];
 
             if (!isToday) {
                 // Never shrink a stored day. A day that is still inside the
@@ -354,6 +528,64 @@ public class UsageRepo {
                     cv.put("last_ts", v[2]);
                     w.insertWithOnConflict("app_usage", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
                 }
+
+                // Hourly rows, from the same interval scan, so the 24 buckets always
+                // add up to the daily total written below.
+                w.delete("hour_stat", "day=?", new String[]{d});
+                w.delete("app_hour", "day=?", new String[]{d});
+                for (int h = 0; h < 24; h++) {
+                    ContentValues hv = new ContentValues();
+                    hv.put("day", d);
+                    hv.put("hour", h);
+                    hv.put("screen_on_ms", hs.screenOnMs[h]);
+                    hv.put("unlocked_ms", hs.unlockedMs[h]);
+                    hv.put("unlock_count", hs.unlockCount[h]);
+                    w.insertWithOnConflict("hour_stat", null, hv, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                for (Map.Entry<Integer, Map<String, long[]>> he : hs.apps.entrySet()) {
+                    int h = he.getKey();
+                    List<Map.Entry<String, long[]>> rows =
+                            new ArrayList<>(he.getValue().entrySet());
+                    Collections.sort(rows, new Comparator<Map.Entry<String, long[]>>() {
+                        @Override public int compare(Map.Entry<String, long[]> a,
+                                                     Map.Entry<String, long[]> b) {
+                            return Long.compare(b.getValue()[0], a.getValue()[0]);
+                        }
+                    });
+                    long tailMs = 0, tailFirst = 0, tailLast = 0;
+                    int kept = 0;
+                    for (Map.Entry<String, long[]> row : rows) {
+                        long[] v = row.getValue();
+                        if (v[0] <= 0) continue;
+                        if (kept >= APPS_PER_HOUR) {
+                            tailMs += v[0];
+                            if (tailFirst == 0 || v[1] < tailFirst) tailFirst = v[1];
+                            if (v[2] > tailLast) tailLast = v[2];
+                            continue;
+                        }
+                        ContentValues av = new ContentValues();
+                        av.put("day", d);
+                        av.put("hour", h);
+                        av.put("pkg", row.getKey());
+                        av.put("total_ms", v[0]);
+                        av.put("first_ts", v[1]);
+                        av.put("last_ts", v[2]);
+                        w.insertWithOnConflict("app_hour", null, av, SQLiteDatabase.CONFLICT_REPLACE);
+                        kept++;
+                    }
+                    if (tailMs > 0) {
+                        // Fold the overflow into one row rather than dropping it, so the
+                        // hour's app total still reconciles with its screen-on time.
+                        ContentValues av = new ContentValues();
+                        av.put("day", d);
+                        av.put("hour", h);
+                        av.put("pkg", PKG_OTHER);
+                        av.put("total_ms", tailMs);
+                        av.put("first_ts", tailFirst);
+                        av.put("last_ts", tailLast);
+                        w.insertWithOnConflict("app_hour", null, av, SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                }
                 ContentValues cv = new ContentValues();
                 cv.put("day", d);
                 cv.put("total_ms", sc.screenOnMs);
@@ -362,6 +594,7 @@ public class UsageRepo {
                 cv.put("app_count", sc.apps.size());
                 cv.put("created_at", nowMs);
                 cv.put("pair_ver", PAIR_VERSION);
+                cv.put("hour_ver", HOUR_VERSION);
                 w.insertWithOnConflict("day_total", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
                 w.setTransactionSuccessful();
                 android.util.Log.i("ScreenTime", "day " + d
@@ -370,6 +603,8 @@ public class UsageRepo {
                         + " unlocks=" + sc.unlockCount
                         + " apps=" + sc.apps.size()
                         + " appSum=" + total / 60000 + "min"
+                        + " hoursSum=" + hoursSum / 60000 + "min"
+                        + (hoursSum != sc.screenOnMs ? "  (HOUR SUM MISMATCH)" : "")
                         + (total > sc.screenOnMs ? "  (app sum exceeds screen-on)" : ""));
             } finally {
                 w.endTransaction();
@@ -401,11 +636,28 @@ public class UsageRepo {
         long endOfDay = nextMidnight(day);
         if (endOfDay <= 0) return false;
         Cursor c = db.getReadableDatabase().rawQuery(
-                "SELECT 1 FROM day_total WHERE day=? AND created_at>=? AND pair_ver>=?",
-                new String[]{day, String.valueOf(endOfDay), String.valueOf(PAIR_VERSION)});
+                "SELECT 1 FROM day_total WHERE day=? AND created_at>=? AND pair_ver>=?"
+                        + " AND hour_ver>=?",
+                new String[]{day, String.valueOf(endOfDay), String.valueOf(PAIR_VERSION),
+                        String.valueOf(HOUR_VERSION)});
         boolean b = c.moveToFirst();
         c.close();
         return b;
+    }
+
+    /**
+     * Remember that this day cannot get hourly rows (its events are gone), so the
+     * hourly side stops being retried. Only the version column is touched; totals
+     * stay exactly as they were.
+     */
+    private void markHourDone(String day) {
+        try {
+            db.getWritableDatabase().execSQL(
+                    "UPDATE day_total SET hour_ver=? WHERE day=? AND hour_ver<?",
+                    new Object[]{Integer.valueOf(HOUR_VERSION), day,
+                            Integer.valueOf(HOUR_VERSION)});
+        } catch (Throwable ignore) {
+        }
     }
 
     /** Stored screen-on total for a day, or -1 when the day has no row yet. */
@@ -415,6 +667,69 @@ public class UsageRepo {
         long v = c.moveToFirst() ? c.getLong(0) : -1;
         c.close();
         return v;
+    }
+
+    // ------------------------------------------------------------ hourly reads
+
+    /**
+     * Hourly breakdown for a day.
+     *
+     * Today is computed live from raw events so the current hour keeps growing; every
+     * other day is read back from what refresh() archived. The result is empty
+     * (hasEvents false, buckets zero) when the day has no hourly data, which is the
+     * normal case for days older than this feature.
+     */
+    public HourScan hourScan(String day) {
+        if (day != null && day.equals(today())) {
+            long from = midnight(day);
+            long to = Math.min(nextMidnight(day), now());
+            HourScan live = scanHours(from, to);
+            if (live.hasEvents) return live;
+        }
+        return storedHours(day);
+    }
+
+    /** True when hourly rows exist for the day (live for today, archived otherwise). */
+    public boolean hasHourData(String day) {
+        if (day != null && day.equals(today())) return true;
+        Cursor c = db.getReadableDatabase().rawQuery(
+                "SELECT 1 FROM hour_stat WHERE day=? LIMIT 1", new String[]{day});
+        boolean b = c.moveToFirst();
+        c.close();
+        return b;
+    }
+
+    /** Read the archived hourly tables back into a HourScan. */
+    private HourScan storedHours(String day) {
+        HourScan out = new HourScan();
+        Cursor c = db.getReadableDatabase().rawQuery(
+                "SELECT hour, screen_on_ms, unlocked_ms, unlock_count FROM hour_stat"
+                        + " WHERE day=?", new String[]{day});
+        while (c.moveToNext()) {
+            int h = c.getInt(0);
+            if (h < 0 || h > 23) continue;
+            out.screenOnMs[h] = c.getLong(1);
+            out.unlockedMs[h] = c.getLong(2);
+            out.unlockCount[h] = c.getInt(3);
+            out.hasEvents = true;
+        }
+        c.close();
+
+        Cursor a = db.getReadableDatabase().rawQuery(
+                "SELECT hour, pkg, total_ms, first_ts, last_ts FROM app_hour"
+                        + " WHERE day=? ORDER BY hour ASC, total_ms DESC", new String[]{day});
+        while (a.moveToNext()) {
+            int h = a.getInt(0);
+            if (h < 0 || h > 23) continue;
+            Map<String, long[]> m = out.apps.get(h);
+            if (m == null) {
+                m = new LinkedHashMap<>();
+                out.apps.put(h, m);
+            }
+            m.put(a.getString(1), new long[]{a.getLong(2), a.getLong(3), a.getLong(4)});
+        }
+        a.close();
+        return out;
     }
 
     public Map<String, Long> totals(int limitDays) {
